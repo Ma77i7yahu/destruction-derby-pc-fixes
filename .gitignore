@@ -1,0 +1,9 @@
+# Builds and game files never go in the repo; the installer is attached to Releases instead.
+*.exe
+*.dll
+*.zip
+*.EXE
+*.orig
+*.png
+__pycache__/
+dist/
