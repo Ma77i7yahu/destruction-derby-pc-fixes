@@ -6,4 +6,4 @@ export PATH=/mingw32/bin:/g/msys64/mingw32/bin:$PATH
 cd "$(dirname "$0")"
 mkdir -p build
 gcc -O2 -Wall -Wno-unused-function -shared -static-libgcc -o build/AYAPI.DLL ayapi.c \
-    -Wl,--enable-stdcall-fixup -Wl,--kill-at -Wl,--disable-dynamicbase -lwinmm -lgdi32 -luser32 -ladvapi32 "$@"
+    -Wl,--enable-stdcall-fixup -Wl,--kill-at -Wl,--disable-dynamicbase -lwinmm -lgdi32 -luser32 -ladvapi32 -l:libz.a "$@"

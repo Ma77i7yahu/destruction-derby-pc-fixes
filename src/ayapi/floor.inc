@@ -165,9 +165,10 @@ static int floor_draw(void)
     begin_scene();
     IDirect3DDevice9Ex_DrawPrimitiveUP(g_dev, D3DPT_TRIANGLELIST, n / 3, v, sizeof(DV));
     /* restore the normal sampler setup */
-    IDirect3DDevice9Ex_SetSamplerState(g_dev, 0, D3DSAMP_MINFILTER, cfg_filter ? D3DTEXF_LINEAR : D3DTEXF_POINT);
+    IDirect3DDevice9Ex_SetSamplerState(g_dev, 0, D3DSAMP_MINFILTER, cfg_filter ? (cfg_mips ? D3DTEXF_ANISOTROPIC : D3DTEXF_LINEAR) : D3DTEXF_POINT);
+    IDirect3DDevice9Ex_SetSamplerState(g_dev, 0, D3DSAMP_MAXANISOTROPY, 8);
     IDirect3DDevice9Ex_SetSamplerState(g_dev, 0, D3DSAMP_MAGFILTER, cfg_filter ? D3DTEXF_LINEAR : D3DTEXF_POINT);
-    IDirect3DDevice9Ex_SetSamplerState(g_dev, 0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    IDirect3DDevice9Ex_SetSamplerState(g_dev, 0, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
     invalidate_state();
     return 1;
 }

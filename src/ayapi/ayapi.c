@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <zlib.h>
 
 #define EXPORT __declspec(dllexport)
 
@@ -30,6 +31,8 @@ static FILE *g_log;
 static int cfg_log, cfg_vsync, cfg_filter, cfg_stretch, cfg_ss, cfg_fps, cfg_windowed;
 static int cfg_win_w, cfg_win_h, cfg_dump, cfg_lit2x, cfg_music;
 static int cfg_interp;
+static int cfg_mips;
+static int cfg_hd;
 static int g_lod_pct;
 static int cfg_gpufloor = 1;
 static int cfg_wide, g_wide_frame;
@@ -79,6 +82,8 @@ static void load_config(void)
     g_maxcoord   = ini_int("Display", "MaxPolyCoord", 12000);
     cfg_music    = ini_int("Audio", "Music", 1);
     cfg_log      = ini_int("Debug", "Log", 0);
+    cfg_mips     = ini_int("Display", "Mipmaps", 1);
+    cfg_hd       = ini_int("Display", "HdMenus", 1);
     cfg_dump     = ini_int("Debug", "DumpTextures", 0);
     if (cfg_ss < 1) cfg_ss = 1;
     if (cfg_ss > 4) cfg_ss = 4;
@@ -258,6 +263,65 @@ static void dump_bmp(const char *name, int w, int h, const DWORD *px)
     fclose(f);
 }
 
+/* ---- sharper menu pictures: hdmenus.pak, found by the hash of the game's own picture */
+#include "hdpack.h"
+static FILE *g_hpf;
+static HPENT *g_hpe;
+static unsigned g_hpn;
+static unsigned hash_pix(const void *d, int n) { const BYTE *b = d; unsigned h = 2166136261u; while (n--) h = (h ^ *b++) * 16777619u; return h; }
+
+static void hd_open(void)
+{
+    char p[MAX_PATH]; DWORD hd[2];
+    if (!cfg_hd) return;
+    snprintf(p, sizeof p, "%s\\hdmenus.pak", g_dir);
+    if (!(g_hpf = fopen(p, "rb"))) { LOG("no hdmenus.pak\n"); return; }
+    if (fread(hd, 4, 2, g_hpf) == 2 && hd[0] == HP_MAGIC && hd[1] <= 4096 && (g_hpe = malloc(hd[1] * sizeof *g_hpe))
+        && fread(g_hpe, sizeof *g_hpe, hd[1], g_hpf) == hd[1]) g_hpn = hd[1];
+    LOG("hdmenus.pak: %u pictures\n", g_hpn);
+}
+
+/* src = the game's picture (16-bit, n bytes); returns 32-bit pixels or NULL */
+static DWORD *hd_load(char kind, const void *src, int n, int *w, int *hh)
+{
+    unsigned i, h;
+    if (!g_hpn) return NULL;
+    h = hash_pix(src, n);
+    for (i = 0; i < g_hpn; i++) {
+        const HPENT *e = &g_hpe[i];
+        uint64_t k[2]; uLongf raw; BYTE *z, *f, *o, *b; int x, y, W, ok;
+        if (e->hash != h || e->kind != (DWORD)(BYTE)kind || e->ow * e->oh * 2 != n) continue;
+        W = e->w * 4; raw = (uLongf)(W + 1) * e->h;
+        z = malloc(e->len); f = malloc(raw); o = malloc((size_t)W * e->h); b = malloc(W);
+        ok = z && f && o && b && !fseek(g_hpf, e->off, SEEK_SET) && fread(z, 1, e->len, g_hpf) == e->len;
+        if (ok) {
+            hp_key(src, n / 2, k); hp_scramble(z, e->len, k);
+            ok = uncompress(f, &raw, z, e->len) == Z_OK && raw == (uLongf)(W + 1) * e->h;
+        }
+        if (ok) {
+            for (y = 0; y < e->h; y++) {         /* undo the row filters (as in PNG) */
+                const BYTE *q = f + (size_t)y * (W + 1); BYTE *d = o + (size_t)y * W, *u = d - W;
+                for (x = 0; x < W; x++) {
+                    int A = x > 3 ? d[x - 4] : 0, B = y ? u[x] : 0, C = x > 3 && y ? u[x - 4] : 0;
+                    d[x] = q[x + 1] + (q[0] == 0 ? 0 : q[0] == 1 ? A : q[0] == 2 ? B : q[0] == 3 ? (A + B) / 2 : hp_paeth(A, B, C));
+                }
+            }
+            for (y = 0; y < e->h; y++) {         /* add the difference to the game's own picture */
+                BYTE *d = o + (size_t)y * W;
+                hp_base_row(src, e->ow, e->oh, e->w, e->h, y, b);
+                for (x = 0; x < W; x++) d[x] += b[x];
+            }
+            *w = e->w; *hh = e->h;
+        } else LOG("hdmenus.pak: picture %08x unreadable\n", h);
+        free(z); free(f); free(b);
+        if (!ok) { free(o); o = NULL; }
+        return (DWORD *)o;
+    }
+    return NULL;
+}
+static FILE *g_layout;                 /* development aid, see present_front */
+static unsigned tex_hash(TEXH *t);
+
 /* convert + bleed colour of opaque texels into transparent ones (clean bilinear edges) */
 static void build_argb(const TEXH *t, DWORD *out)
 {
@@ -298,14 +362,34 @@ static void build_argb(const TEXH *t, DWORD *out)
     for (i = 0; i < w * h; i++) if ((out[i] >> 24) == 1) out[i] &= 0x00ffffff;
 }
 
+static unsigned tex_hash(TEXH *t) { return hash_pix(t->pix, t->w * t->h * t->depth); }
 static void upload_tex(TEXH *t)
 {
+    if (t->dirty || !t->tex) {
+        int w, h, yy; D3DLOCKED_RECT l; DWORD *px = t->depth == 2 ? hd_load('t', t->pix, t->w * t->h * 2, &w, &h) : NULL;
+        if (!px && t->w == 64 && t->h == 64 && t->depth == 2) {   /* spinning button = top half + bottom half */
+            int w2, h2; DWORD *a = hd_load('t', t->pix, 4096, &w, &h), *b = hd_load('t', t->pix + 4096, 4096, &w2, &h2);
+            if (a && b && w == w2) { px = malloc(w * (h + h2) * 4); memcpy(px, a, w * h * 4); memcpy(px + w * h, b, w * h2 * 4); h += h2; }
+            free(a); free(b);
+        }
+        if (t->tex) { IDirect3DTexture9_Release(t->tex); t->tex = NULL; }
+        if (px) {
+            if (SUCCEEDED(IDirect3DDevice9Ex_CreateTexture(g_dev, w, h, 0, D3DUSAGE_DYNAMIC | D3DUSAGE_AUTOGENMIPMAP, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &t->tex, NULL))
+                && SUCCEEDED(IDirect3DTexture9_LockRect(t->tex, 0, &l, NULL, D3DLOCK_DISCARD))) {
+                for (yy = 0; yy < h; yy++) memcpy((BYTE *)l.pBits + yy * l.Pitch, px + yy * w, w * 4);
+                IDirect3DTexture9_UnlockRect(t->tex, 0); t->dirty = 0;
+            }
+            free(px); if (!t->dirty) return;
+        }
+    }
     D3DLOCKED_RECT lr;
     DWORD *tmp;
     int y;
     if (!t->dirty && t->tex) return;
+    int levels = 1, lv;
+    if (cfg_mips && t->res2 != (void *)2) while (levels < 4 && (t->w >> levels) >= 4 && (t->h >> levels) >= 4) levels++;
     if (!t->tex) {
-        if (FAILED(IDirect3DDevice9Ex_CreateTexture(g_dev, t->w, t->h, 1, D3DUSAGE_DYNAMIC,
+        if (FAILED(IDirect3DDevice9Ex_CreateTexture(g_dev, t->w, t->h, levels, D3DUSAGE_DYNAMIC,
                     D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &t->tex, NULL))) {
             LOG("CreateTexture %dx%d failed\n", t->w, t->h);
             return;
@@ -320,8 +404,26 @@ static void upload_tex(TEXH *t)
     }
     if (cfg_dump) {
         char nm[64];
-        snprintf(nm, sizeof nm, "tex%04d_%dx%d_f%x", t->id, t->w, t->h, t->flags);
+        snprintf(nm, sizeof nm, "t%08x", tex_hash(t));
         dump_bmp(nm, t->w, t->h, tmp);
+    }
+    if ((int)IDirect3DTexture9_GetLevelCount(t->tex) < levels) levels = IDirect3DTexture9_GetLevelCount(t->tex);
+    for (lv = 1; lv < levels; lv++) {        /* smaller copies for distant surfaces (no shimmer) */
+        int pw = t->w >> (lv - 1), w = t->w >> lv, h = t->h >> lv, x, c;
+        for (y = 0; y < h; y++) for (x = 0; x < w; x++) {
+            DWORD q[4] = { tmp[2*y*pw + 2*x], tmp[2*y*pw + 2*x + 1], tmp[(2*y+1)*pw + 2*x], tmp[(2*y+1)*pw + 2*x + 1] }, o = 0;
+            int a = (q[0] >> 24) + (q[1] >> 24) + (q[2] >> 24) + (q[3] >> 24), i;
+            for (c = 0; c < 24; c += 8) {
+                int s = 0;
+                for (i = 0; i < 4; i++) s += (int)((q[i] >> c) & 255) * (a ? (int)(q[i] >> 24) : 1);
+                o |= (DWORD)(s / (a ? a : 4)) << c;
+            }
+            tmp[y * w + x] = o | (DWORD)(a / 4) << 24;
+        }
+        if (SUCCEEDED(IDirect3DTexture9_LockRect(t->tex, lv, &lr, NULL, 0))) {
+            for (y = 0; y < h; y++) memcpy((BYTE *)lr.pBits + y * lr.Pitch, tmp + y * w, w * 4);
+            IDirect3DTexture9_UnlockRect(t->tex, lv);
+        }
     }
     free(tmp);
     t->dirty = 0;
@@ -376,6 +478,8 @@ static int tex_is_live(const TEXH *t)
     return 0;
 }
 static DWORD g_cur_prim_type;
+extern DWORD g_face_ebp;
+static int pg_draw(DWORD type, const AYCOL *col, const AYTCOORD **tp, int n, DWORD flags);
 static FILE *g_capture;
 static void set_tex(TEXH *t)
 {
@@ -452,6 +556,7 @@ static void poly_tex(const AYVERT3 **vp, const AYCOL **cp, const AYTCOORD **tp, 
     }
     if (!t) return;
     if (n > 16) n = 16;
+    if (g_layout) { fprintf(g_layout, "P %08x %d %d %d", tex_hash(t), t->w, t->h, n); for (i = 0; i < n; i++) fprintf(g_layout, " %g,%g,%g,%g", vp[i]->x, vp[i]->y, (float)tp[i]->u, (float)tp[i]->v); fprintf(g_layout, " m%d c%d p%d W", prim_mode(flags, 1), cp[0]->r, persp); for (i = 0; i < n; i++) fprintf(g_layout, " %g,%g", vp[i]->z, vp[i]->w); fprintf(g_layout, "\n"); }
     want_state(t, prim_mode(flags, 1));
     for (i = 0; i < n; i++)
         mkv(&v[i], vp[i]->x, vp[i]->y, vp[i]->w, cp[i], tp[i]->u, tp[i]->v, t, persp);
@@ -502,6 +607,7 @@ static void rect_draw(float x, float y, float w, float h, const AYCOL *c, DWORD 
         else x = W * 0.5f + (x - W * 0.5f) * k;
         w *= k;
     }
+    if (g_layout && t) fprintf(g_layout, "R %08x %g %g %g %g %g %g %g %g %d %d %d c%d\n", tex_hash(t), x, y, w, h, u, v, uw, vh, t->w, t->h, prim_mode(flags, 1), c->r);
     if (t) {
         mkv(&q[0], x, y, 1, &cc, u, v, t, 0);
         mkv(&q[1], x + w, y, 1, &cc, u + uw, v, t, 0);
@@ -574,6 +680,7 @@ static void draw_prim(void *p)
         }
         if (cfg_log >= 4) LOG("F%d col %d,%d,%d,%d / %d,%d,%d flags %lx\n", n, cp[0]->r, cp[0]->g, cp[0]->b, cp[0]->a,
                               cp[1]->r, cp[1]->g, cp[1]->b, FL(p, type == 3 ? 0x48 : 0x5c));
+        if (g_face_ebp && pg_draw(type, cp[0], NULL, n, FL(p, type == 3 ? 0x48 : 0x5c))) break;
         poly_lit(vp, cp, n, FL(p, type == 3 ? 0x48 : 0x5c));
         break;
     case 8: /* G3: col0..2, vert0..2 */
@@ -605,6 +712,7 @@ static void draw_prim(void *p)
             vp[i] = (AYVERT3 *)b; cp[i] = AT(p, 0x1c, AYCOL); /* flat: vertex 0 colour */ tp[i] = (AYTCOORD *)(b + 0x18);
         }
         if (cfg_log >= 4) { const BYTE *b = (const BYTE *)p + 0xc; LOG("FT%d c0 %d,%d,%d c1 %d,%d,%d c2 %d,%d,%d flags %lx\n", n, b[0x12], b[0x11], b[0x10], b[0x32], b[0x31], b[0x30], b[0x52], b[0x51], b[0x50], FL(p, type == 13 ? 0x6c : 0x8c)); }
+        if (g_face_ebp && pg_draw(type, cp[0], tp, n, FL(p, type == 13 ? 0x6c : 0x8c))) break;
         poly_tex(vp, cp, tp, n, FL(p, type == 13 ? 0x6c : 0x8c));
         break;
     case 18: /* GT3: col0..2, vert0..2, flags 0x48, tex 0x4c, t0..2 0x50 */
@@ -736,7 +844,9 @@ static void set_default_states(void)
     IDirect3DDevice9_SetRenderState(d, D3DRS_CULLMODE, D3DCULL_NONE);
     IDirect3DDevice9_SetRenderState(d, D3DRS_SHADEMODE, D3DSHADE_GOURAUD);
     IDirect3DDevice9_SetRenderState(d, D3DRS_DITHERENABLE, FALSE);
-    IDirect3DDevice9_SetSamplerState(d, 0, D3DSAMP_MINFILTER, f);
+    IDirect3DDevice9_SetSamplerState(d, 0, D3DSAMP_MINFILTER, cfg_filter && cfg_mips ? D3DTEXF_ANISOTROPIC : f);
+    IDirect3DDevice9_SetSamplerState(d, 0, D3DSAMP_MAXANISOTROPY, 8);
+    IDirect3DDevice9_SetSamplerState(d, 0, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
     IDirect3DDevice9_SetSamplerState(d, 0, D3DSAMP_MAGFILTER, f);
     IDirect3DDevice9_SetSamplerState(d, 0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
     IDirect3DDevice9_SetSamplerState(d, 0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
@@ -848,7 +958,7 @@ static void upload_buffer(int i)
         DWORD *tmp = malloc(g_gw * g_gh * 4);
         char nm[32];
         for (y = 0; y < g_gw * g_gh; y++) tmp[y] = conv_pixel(g_buf_pix[i][y] | 0x8000, 0);
-        snprintf(nm, sizeof nm, "buffer%d_%u", i, g_frame);
+        snprintf(nm, sizeof nm, "b%08x", hash_pix(g_buf_pix[i], g_gw * g_gh * 2));
         dump_bmp(nm, g_gw, g_gh, tmp);
         free(tmp);
     }
@@ -889,6 +999,26 @@ static void present_front(void)
         SetRect(&dst, (g_scr_w - w) / 2, (g_scr_h - h) / 2, (g_scr_w - w) / 2 + w, (g_scr_h - h) / 2 + h);
     }
     IDirect3DDevice9Ex_StretchRect(g_dev, g_rts[0], NULL, bb, &dst, D3DTEXF_LINEAR);
+    if (cfg_log >= 1) {   /* development: a file "snap" asks for one frame's layout, then its picture */
+        char a[MAX_PATH]; snprintf(a, sizeof a, "%s\\snap", g_dir);
+        if (g_layout) {
+            IDirect3DSurface9 *m = NULL; D3DLOCKED_RECT l;
+            fclose(g_layout); g_layout = NULL;
+            { int i; for (i = 0; i < g_live_n; i++) { TEXH *t = g_live_tex[i]; char nm[64]; DWORD *px = malloc(t->w * t->h * 4);
+                build_argb(t, px); snprintf(nm, sizeof nm, "L%04d_%08x_%dx%d", t->id, tex_hash(t), t->w, t->h); dump_bmp(nm, t->w, t->h, px); free(px); } }
+            if (SUCCEEDED(IDirect3DDevice9Ex_CreateOffscreenPlainSurface(g_dev, g_rw, g_rh, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &m, NULL))) {
+                if (SUCCEEDED(IDirect3DDevice9Ex_GetRenderTargetData(g_dev, g_rts[0], m)) && SUCCEEDED(IDirect3DSurface9_LockRect(m, &l, NULL, D3DLOCK_READONLY))) {
+                    DWORD *t = malloc(g_rw * g_rh * 4); int yy;
+                    for (yy = 0; yy < g_rh; yy++) memcpy(t + yy * g_rw, (BYTE *)l.pBits + yy * l.Pitch, g_rw * 4);
+                    IDirect3DSurface9_UnlockRect(m); dump_bmp("snap", g_rw, g_rh, t); free(t);
+                }
+                IDirect3DSurface9_Release(m);
+            }
+            DeleteFileA(a);
+        } else if (GetFileAttributesA(a) != INVALID_FILE_ATTRIBUTES) {
+            char b[MAX_PATH]; snprintf(b, sizeof b, "%s\\layout.txt", g_dir); g_layout = fopen(b, "w");
+        }
+    }
     IDirect3DSurface9_Release(bb);
     IDirect3DDevice9Ex_PresentEx(g_dev, NULL, NULL, NULL, NULL, 0);
     g_wide_frame = 0;
@@ -1043,8 +1173,21 @@ EXPORT int AYBlitBuffer(int dest, int src, AYRECT *dr, AYRECT *sr)
     if (dest <= 1 && src >= 2 && src < MAXBUF && g_buf_pix[src]) {
         set_rt(dest);
         if (!(src == 2 && dest == 1 && floor_draw())) {
+            int w, h, yy; unsigned hb = 0; static unsigned last; static IDirect3DTexture9 *ht;
+            if (g_layout || g_buf_dirty[src] || !last) hb = hash_pix(g_buf_pix[src], g_gw * g_gh * 2); else hb = last;
+            if (g_layout) fprintf(g_layout, "B %08x\n", hb);
             upload_buffer(src);
-            blit_image_tex(g_buf_tex[src], g_gw, g_gh, dr, sr);
+            if (hb != last) {
+                D3DLOCKED_RECT l; DWORD *px = hd_load('b', g_buf_pix[src], g_gw * g_gh * 2, &w, &h);
+                if (ht) { IDirect3DTexture9_Release(ht); ht = NULL; }
+                if (px && SUCCEEDED(IDirect3DDevice9Ex_CreateTexture(g_dev, w, h, 0, D3DUSAGE_DYNAMIC | D3DUSAGE_AUTOGENMIPMAP, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, &ht, NULL))
+                    && SUCCEEDED(IDirect3DTexture9_LockRect(ht, 0, &l, NULL, D3DLOCK_DISCARD))) {
+                    for (yy = 0; yy < h; yy++) memcpy((BYTE *)l.pBits + yy * l.Pitch, px + yy * w, w * 4);
+                    IDirect3DTexture9_UnlockRect(ht, 0);
+                }
+                free(px); last = hb;
+            }
+            blit_image_tex(ht ? ht : g_buf_tex[src], g_gw, g_gh, dr, sr);
         }
         if (dest == 0) { if (g_interp) g_present_pending = 1; else present_front(); }
         return 0;
@@ -1146,9 +1289,10 @@ EXPORT int AYMoveImage(TEXH *src, AYRECT *sr, TEXH *dst, AYRECT *dr)
 
 EXPORT int AYRenderPrim(void *prim)
 {
-    if (!g_display_mask || !g_dev || !prim) return 0;
+    if (!g_display_mask || !g_dev || !prim) { g_face_ebp = 0; return 0; }
     set_rt(1);
     draw_prim(prim);
+    g_face_ebp = 0;
     return 0;
 }
 
@@ -1459,6 +1603,7 @@ static DWORD patch_call(DWORD at, DWORD expect_target, void *fn)
 
 #include "interp.inc"
 #include "lod.inc"
+#include "precise.inc"
 
 static void install_hooks(void)
 {
@@ -1467,6 +1612,8 @@ static void install_hooks(void)
     interp_install();
     lod_install();
     floor_install();
+    pg_install();
+    hd_open();
     /* cli/sti helpers (allowed on Win95, privileged-instruction crash on NT) -> plain ret */
     patch_bytes(0x4177c8, "\xfa\xc3\xfb\xc3", "\xc3\xc3\xc3\xc3", 4);
     if ((p = patch_iat(exe, "GDI32.dll", "ExtEscape", hook_ExtEscape))) real_ExtEscape = p;

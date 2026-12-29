@@ -12,7 +12,7 @@ using System.Security.Cryptography;
 using System.Windows.Forms;
 
 static class Setup {
-    public const string Dll = "AYAPI.DLL", Kept = "AYAPI_S3.DLL", Ini = "ayapi.ini", Exe = "DD.EXE";
+    public const string Dll = "AYAPI.DLL", Kept = "AYAPI_S3.DLL", Ini = "ayapi.ini", Pak = "hdmenus.pak", Exe = "DD.EXE";
     public const string TestedExeMd5 = "d060a0dd240afa8f70a0a7656a43b16d";   // 467,456 bytes
     public const string S3DllMd5 = "c21a4f966928b7805f1718466dbab337";       // 144,080 bytes
     static readonly string[] Junk = { "ayapi.log", "ayapi_crash.log", "capture.txt" };
@@ -35,24 +35,30 @@ static class Setup {
         return File.Exists(Path.Combine(dir, Dll)) || File.Exists(Path.Combine(dir, Kept))
             || Md5File(Path.Combine(dir, Exe)) == TestedExeMd5;
     }
+    // Any version of this fix (they all contain the settings file's name; the S3 original doesn't).
+    public static bool IsOurs(string dll) {
+        return File.Exists(dll) && System.Text.Encoding.ASCII.GetString(File.ReadAllBytes(dll)).Contains(Ini);
+    }
+    public static bool OlderInstalled(string dir) { return !Installed(dir) && IsOurs(Path.Combine(dir, Dll)); }
     public static bool Installed(string dir) { return Md5File(Path.Combine(dir, Dll)) == OurDllMd5; }
 
     public static void Install(string dir) {
         string dll = Path.Combine(dir, Dll), kept = Path.Combine(dir, Kept), ini = Path.Combine(dir, Ini);
-        if (File.Exists(dll) && !Installed(dir)) {
+        if (File.Exists(dll) && !IsOurs(dll)) {   // updating an older version must leave the kept original alone
             if (File.Exists(kept)) File.Delete(kept);   // an older copy; the one in use is the real one
             File.Move(dll, kept);
         }
         File.WriteAllBytes(dll, Res(Dll));
+        File.WriteAllBytes(Path.Combine(dir, Pak), Res(Pak));
         if (!File.Exists(ini)) File.WriteAllBytes(ini, Res(Ini));   // keep the player's own settings
         Directory.CreateDirectory(Path.Combine(dir, "MUSIC"));
     }
 
     public static void Remove(string dir) {
         string dll = Path.Combine(dir, Dll), kept = Path.Combine(dir, Kept);
-        if (Installed(dir)) File.Delete(dll);
+        if (IsOurs(dll)) File.Delete(dll);
         if (File.Exists(kept) && !File.Exists(dll)) File.Move(kept, dll);
-        foreach (var f in new[] { Ini }) {
+        foreach (var f in new[] { Ini, Pak }) {
             var p = Path.Combine(dir, f);
             if (File.Exists(p)) File.Delete(p);
         }
@@ -105,10 +111,12 @@ class SetupForm : Form {
             "- Drawn with Direct3D 9 at your screen's resolution, with smooth (filtered) textures.\r\n" +
             "- Widescreen races: a wider view that fills the screen (menus stay 4:3).\r\n" +
             "- Smooth, sharp GPU-drawn road and grass instead of the 320 x 200 software road.\r\n" +
+            "- Steady scenery: walls, buildings and cars no longer wobble, and their textures no longer bend.\r\n" +
+            "- Sharper menu pictures and lettering.\r\n" +
             "- Cars always use their full-detail models.\r\n" +
             "- No CD needed. CD music plays from MUSIC\\Track02.wav ... Track15.wav (or .mp3) if you add them.\r\n" +
             "- Fixes the crash on leaving the attract demo on Windows NT/10/11.\r\n\r\n" +
-            "Files added to the game folder: AYAPI.DLL (replacement) and ayapi.ini (settings). The original AYAPI.DLL is kept " +
+            "Files added to the game folder: AYAPI.DLL (replacement), hdmenus.pak (menu pictures) and ayapi.ini (settings). The original AYAPI.DLL is kept " +
             "as AYAPI_S3.DLL. DD.EXE is not changed. \"Remove\" puts everything back.";
         root.Controls.Add(info);
 
@@ -168,6 +176,10 @@ class SetupForm : Form {
             remove.Enabled = true;
             status.ForeColor = Color.DarkGreen;
             status.Text = "The fix is installed. Install again to update it (your ayapi.ini settings are kept)." + note;
+        } else if (Setup.OlderInstalled(Dir)) {
+            remove.Enabled = true;
+            status.ForeColor = Color.DarkGreen;
+            status.Text = "Another version of this fix is installed. Install to update it (your ayapi.ini settings are kept)." + note;
         } else {
             remove.Enabled = File.Exists(Path.Combine(Dir, Setup.Kept)) || File.Exists(Path.Combine(Dir, Setup.Ini));
             status.ForeColor = SystemColors.ControlText;
